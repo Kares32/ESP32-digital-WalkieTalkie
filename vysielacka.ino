@@ -1,5 +1,4 @@
-
-//VERZIA 50.4
+/*V50*/
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -34,12 +33,13 @@ int bufferIndex = 0;
 bool isReceiving = false;
 unsigned long lastPacketTime = 0;
 
+
 void setupI2S() {
   i2s_config_t i2s_config = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX),
     .sample_rate = HARDWARE_SAMPLE_RATE,
     .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+    .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT, 
     .communication_format = I2S_COMM_FORMAT_I2S,
     .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
     .dma_buf_count = 8,
@@ -58,40 +58,44 @@ void setupI2S() {
 }
 
 void playAudio() {
-  if (bufferIndex > 200) { 
-    Serial.printf(">>> PREHRAVAM %d bajtov <<<\n", bufferIndex);
-    digitalWrite(PIN_AMP_SD, HIGH);
+  if (bufferIndex > 0) {
+    Serial.print(">>> PREHRAVAM AUDIO: ");
+    Serial.print(bufferIndex);
+    Serial.println(" bajtov <<<");
+
+    digitalWrite(PIN_AMP_SD, HIGH); 
     delay(150); 
 
     int pos = 0;
     while (pos < bufferIndex) {
-      int32_t outBuf[256]; 
+      int32_t outBuf[256]; // Buffer pre zdvojnasobene data
       int toWrite = min(64, bufferIndex - pos);
       
       for (int i = 0; i < toWrite; i++) {
-        int32_t base_val = (int32_t)audioBuffer[pos + i] - 128; 
+        // Hlasitost << 22 aby to v ziadnom pripade nechrcalo
+        int32_t sample = ((int32_t)audioBuffer[pos + i] - 128) << 22; 
         
 
-        int32_t sample = base_val << 23; 
-        
-        outBuf[i * 4]     = sample; 
-        outBuf[i * 4 + 1] = sample; 
-        outBuf[i * 4 + 2] = sample; 
-        outBuf[i * 4 + 3] = sample; 
+        outBuf[i * 4]     = sample; // Frame 1 Lavy
+        outBuf[i * 4 + 1] = sample; // Frame 1 Pravy
+        outBuf[i * 4 + 2] = sample; // Frame 2 Lavy
+        outBuf[i * 4 + 3] = sample; // Frame 2 Pravy
       }
       
       size_t bytes_written;
+      // 1 vzorka = 16 bajtov (2 framy * 2 kanaly * 4 bajty)
       i2s_write(I2S_PORT, outBuf, toWrite * 16, &bytes_written, portMAX_DELAY);
       pos += toWrite;
     }
+
     i2s_zero_dma_buffer(I2S_PORT);
-    digitalWrite(PIN_AMP_SD, LOW); 
+    digitalWrite(PIN_AMP_SD, LOW); // Uspime zosilnovac
   }
 
   bufferIndex = 0;
   isReceiving = false;
   digitalWrite(LED_YELLOW, LOW);
-  Serial.println("--- READY ---");
+  Serial.println("--- PREHRAVANIE UKONCENE ---");
 }
 
 void setup() {
@@ -114,52 +118,70 @@ void setup() {
   if (!LoRa.begin(433E6)) while(1);
 
   LoRa.setSpreadingFactor(7);
-  LoRa.setSignalBandwidth(250E3); 
+  LoRa.setSignalBandwidth(250E3);
 
-  setupI2S();
-  Serial.println("=== V50.4 (250kHz TURBO) READY ===");
+  setupI2S(); 
+
+  Serial.println("=========================================");
+  Serial.println("=== Vyielacka READY ===");
+  Serial.println("=========================================");
 }
 
 void loop() {
-  // --- VYSIELANIE ---
   if (digitalRead(PIN_PTT) == LOW) {
     digitalWrite(LED_YELLOW, HIGH);
     digitalWrite(PIN_AMP_SD, LOW); 
-    i2s_zero_dma_buffer(I2S_PORT);
+    i2s_zero_dma_buffer(I2S_PORT); 
     bufferIndex = 0;
     delay(50);
 
-    Serial.println("--- NAHRAVAM ---");
-    float dc_last_in = 0, dc_last_out = 0;
+    Serial.println("--- NAHRAVAM (Hovor cisto a drz PTT) ---");
+    
+    float dc_last_in = 0;
+    float dc_last_out = 0;
     bool first_sample = true;
 
     while (digitalRead(PIN_PTT) == LOW && bufferIndex < BUFFER_SIZE) {
-      int32_t rawBuf[128]; 
+      int32_t rawBuf[128]; // 64 stereo vzoriek
       size_t bytes_read;
       i2s_read(I2S_PORT, rawBuf, sizeof(rawBuf), &bytes_read, portMAX_DELAY);
-      int frames = bytes_read / 8;
+      int frames = bytes_read / 8; // 8 bajtov na stereo ramec
 
       for (int i = 0; i < frames; i++) {
+        // Berieme kazdu DRUHU vzorku, aby sme to zmensili z 16kHz na 8kHz pre LoRu
         if (i % 2 == 0 && bufferIndex < BUFFER_SIZE) {
+            
+            // Bezpecne zlucenie oboch kanalov
             int32_t L = rawBuf[i * 2] >> 16;
             int32_t R = rawBuf[i * 2 + 1] >> 16;
             float in_val = (float)(L + R); 
             
-            if (first_sample) { dc_last_in = in_val; dc_last_out = 0; first_sample = false; }
+            if (first_sample) {
+                dc_last_in = in_val;
+                dc_last_out = 0;
+                first_sample = false;
+            }
+            
+            
             float out_val = in_val - dc_last_in + 0.995 * dc_last_out;
-            dc_last_in = in_val; dc_last_out = out_val;
+            dc_last_in = in_val;
+            dc_last_out = out_val;
             
             int32_t corrected = (int32_t)out_val; 
-            int32_t compressed = corrected >> 10; 
+            
+            // 8-bit kompresia bez osekavania vln!
+            int32_t compressed = corrected >> 8; 
             
             if (compressed > 127)  compressed = 127;
             if (compressed < -128) compressed = -128;
-            audioBuffer[bufferIndex++] = (uint8_t)(compressed + 128);
+            audioBuffer[bufferIndex++] = compressed + 128;
         }
       }
     }
 
-    Serial.printf("Odosielam %d bajtov...\n", bufferIndex);
+    Serial.printf("Nahrate: %d bajtov.\n", bufferIndex);
+    
+    Serial.println("Odosielam...");
     for (int i = 0; i < bufferIndex; i += LORA_PKT_SIZE) {
       int chunkSize = min(LORA_PKT_SIZE, bufferIndex - i);
       LoRa.beginPacket();
@@ -168,44 +190,46 @@ void loop() {
       LoRa.endPacket();
       delay(15); 
     }
-    
-    // Koncový signál 
+
+    // Odoslanie ukoncovacich paketov (poistka)
     for (int k = 0; k < 5; k++) {
       LoRa.beginPacket();
       LoRa.write(0xFF);
       LoRa.endPacket();
-      delay(10);
+      delay(20);
     }
+
     bufferIndex = 0;
+    i2s_zero_dma_buffer(I2S_PORT); // Vycisti I2S po ukonceni
     digitalWrite(LED_YELLOW, LOW);
     Serial.println("--- ODOSLANE ---");
   }
 
-  // --- PRIJIMANIE ---
+  // --- RX MODE ---
   int packetSize = LoRa.parsePacket();
-  if (packetSize > 0) {
+  if (packetSize) {
     uint8_t header = LoRa.read();
-    
+
     if (header == 0x01) {
       if (!isReceiving) {
         isReceiving = true;
         bufferIndex = 0;
         digitalWrite(LED_YELLOW, HIGH);
-        Serial.println("--- PRIJIMAM ---");
       }
       lastPacketTime = millis();
-      while (LoRa.available() && bufferIndex < BUFFER_SIZE) {
+      int bytesToRead = packetSize - 1;
+      int bytesRead = 0;
+      while (LoRa.available() && bytesRead < bytesToRead && bufferIndex < BUFFER_SIZE) {
         audioBuffer[bufferIndex++] = LoRa.read();
+        bytesRead++;
       }
-    } else if (header == 0xFF) {
-      Serial.println("Koniec detekovany.");
+    }
+    else if (header == 0xFF && isReceiving) {
       playAudio();
     }
   }
 
-
   if (isReceiving && (millis() - lastPacketTime > 1500)) {
-    Serial.println("Timeout - hram co mam.");
     playAudio();
   }
 }
